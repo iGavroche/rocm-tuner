@@ -1,0 +1,47 @@
+# WAN 2.2 i2v 14B Training Configuration
+
+[model]
+task = "i2v-A14B"
+dit_path = "./models/wan/wan2.2_i2v_low_noise_14B_fp16.safetensors"
+# dit_high_noise_path = "./models/wan/wan2.2_i2v_high_noise_14B_fp16.safetensors"  # Optional: path to high noise model (disabled for speed)
+vae_path = "./models/wan/wan_2.1_vae.safetensors"
+t5_path = "./models/wan/umt5-xxl-enc-bf16.safetensors"
+timestep_boundary = 0.900  # Default for i2v-A14B
+
+[training]
+network_module = "networks.lora_wan"
+network_dim = 32
+network_alpha = 32
+mixed_precision = "auto"  # Auto-detect based on ROCm stability
+learning_rate = 1.0e-4
+optimizer_type = "AdamW"
+max_train_epochs = 1  # Reduced for quick test
+save_every_n_epochs = 1
+gradient_checkpointing = true
+gradient_accumulation_steps = 1
+blocks_to_swap = 0
+
+[dataset]
+dataset_config = "dataset.toml"
+data_dir = "./data"  # Training data directory
+cache_dir = "./cache"  # Cache directory for latents and encodings (set to null to disable caching)
+resolution = [720, 1280]  # Height, Width
+enable_bucket = true
+bucket_no_upscale = true
+
+[timestep]
+timestep_sampling = "uniform"
+discrete_flow_shift = 5.0
+preserve_distribution_shape = true
+
+[output]
+output_dir = "./output"
+output_name = "wan_i2v_14b_lora"
+
+[rocm]
+# ROCm-specific settings (auto-configured, but can override)
+hip_launch_blocking = false
+amd_log_level = 1
+hip_visible_devices = 0
+
+

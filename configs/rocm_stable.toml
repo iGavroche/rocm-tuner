@@ -1,0 +1,21 @@
+# ROCm Stable Configuration
+
+[rocm]
+# Stable ROCm build settings
+hip_launch_blocking = false
+amd_log_level = 1
+hip_visible_devices = 0
+rocm_debug = 0
+hip_profile = 0
+
+[memory]
+# Memory management for stable builds
+hip_initial_dm_size = null  # Auto-detect
+pytorch_cuda_alloc_conf = "expandable_segments:True"
+
+[precision]
+# Precision settings for stable ROCm
+prefer_fp32 = false  # Use fp16 if stable
+test_fp16_on_startup = true
+
+

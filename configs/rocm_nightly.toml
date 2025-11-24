@@ -1,0 +1,22 @@
+# ROCm Nightly Configuration
+
+[rocm]
+# Nightly ROCm build settings (more conservative)
+hip_launch_blocking = true  # More stable for nightly
+amd_log_level = 2  # More verbose logging
+hip_visible_devices = 0
+rocm_debug = 0
+hip_profile = 0
+
+[memory]
+# Memory management for nightly builds
+hip_initial_dm_size = null  # Auto-detect
+pytorch_cuda_alloc_conf = "expandable_segments:True"
+
+[precision]
+# Precision settings for nightly ROCm (more conservative)
+prefer_fp32 = true  # Prefer fp32 for stability
+test_fp16_on_startup = true
+fallback_to_fp32_on_failure = true
+
+

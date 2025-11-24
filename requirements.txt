@@ -1,0 +1,19 @@
+# WAN i2v Trainer Dependencies
+# Note: PyTorch with ROCm must be installed FIRST using:
+#   uv pip install --index-url https://rocm.nightlies.amd.com/v2/gfx1151/ --pre torch torchaudio torchvision torchsde --upgrade
+# Then install other dependencies with: uv pip install -r requirements.txt --no-deps torch torchvision torchaudio torchsde
+
+accelerate
+transformers
+safetensors
+toml
+tqdm
+pillow
+numpy
+peft
+einops
+opencv-python
+easydict
+ftfy
+regex
+
