@@ -160,7 +160,7 @@ class WAN22I2VEncoder:
     
     def _load_clip(self, clip_path: str, device: torch.device, dtype: torch.dtype) -> Optional[CLIPModel]:
         """Load CLIP model for i2v mode."""
-        # CLIP loading is more complex, may need to be implemented based on parent project
+        # CLIP loading is more complex, may need to be implemented
         # For now, return None if not available
         logger.warning("CLIP loading not fully implemented yet")
         return None

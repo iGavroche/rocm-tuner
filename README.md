@@ -1,6 +1,6 @@
-# ROCm Tuner
+# WAN 2.2 i2v 14B LoRA Training Framework
 
-A clean, optimized training framework for training LoRAs on WAN 2.2 i2v 14B model on Windows with AMD GPUs (ROCm). Specifically designed for gfx1151/Strix Halo architecture with comprehensive ROCm compatibility and stability features.
+A clean, optimized training framework specifically for training LoRAs on WAN 2.2 i2v 14B model on Windows with AMD GPUs (ROCm).
 
 ## Features
 
@@ -49,20 +49,14 @@ The project is organized into several key components:
 
 ## Usage
 
-### Quick Start
+### Basic Training
 
-1. **Prepare dataset**:
-   - Place images/videos in `./data/` directory
-   - Add `.txt` caption files with same name as images/videos
+1. **Configure training**:
+   Edit `configs/wan_i2v_14b.toml` with your model paths and settings.
 
-2. **Pre-cache latents** (recommended for faster training):
+2. **Start training**:
    ```powershell
-   .\scripts\cache_latents.ps1 -Config configs/wan_i2v_14b.toml
-   ```
-
-3. **Start training**:
-   ```powershell
-   .\scripts\train.ps1 -Config configs/wan_i2v_14b.toml
+   .\scripts\train.ps1
    ```
 
 ### Configuration
@@ -70,18 +64,8 @@ The project is organized into several key components:
 The main configuration file is `configs/wan_i2v_14b.toml`. Key settings:
 
 - **Model paths**: `dit_path`, `vae_path`, `t5_path`
-- **Dataset**: `data_dir`, `cache_dir` (set to `null` to disable caching)
 - **Training**: `network_dim`, `network_alpha`, `learning_rate`, `max_train_epochs`
 - **Precision**: `mixed_precision = "auto"` (auto-detects safest option)
-
-### Dataset Format
-
-- Images: `.jpg`, `.png`, `.webp` in `./data/` directory
-- Videos: `.mp4`, `.avi`, `.mov`, `.webm` in `./data/` directory
-- Captions: `.txt` files with same name as image/video
-- Dataset config: `dataset.toml` (parent project format)
-
-See `docs/TRAINING_GUIDE.md` for complete training workflow.
 
 ## Known Issues and Solutions
 
@@ -113,22 +97,13 @@ pytest tests/
 
 ## Project Status
 
-**Status**: Fully implemented and ready for training.
+**Note**: This is a framework structure. The actual WAN model loading and training code needs to be integrated from `musubi_tuner` or implemented separately.
 
-Key components:
-- ✅ `src/trainer/core/model_loader.py`: WAN model loading with ROCm optimizations
-- ✅ `src/trainer/core/lora.py`: LoRA network application (PEFT-based)
-- ✅ `src/trainer/core/dataset.py`: Dataset loading with automatic caching
-- ✅ `src/trainer/core/encoders.py`: VAE/T5/CLIP encoding pipeline
-- ✅ `src/trainer/core/trainer.py`: Complete training loop
-- ✅ `src/trainer/cache_latents.py`: Pre-caching script for latents and encodings
-
-## Documentation
-
-- **Training Guide**: `docs/TRAINING_GUIDE.md` - Complete step-by-step training workflow
-- **Encoding Pipeline**: `docs/ENCODING_PIPELINE.md` - Encoding architecture and usage
-- **ROCm Research**: `docs/RESEARCH_GFX1151_WAN22.md` - ROCm compatibility findings
-- **Architecture**: `docs/ARCHITECTURE_DECISIONS.md` - Design decisions
+Key components that need implementation:
+- `src/trainer/core/model_loader.py`: Actual WAN model loading
+- `src/trainer/core/lora.py`: LoRA network application
+- `src/trainer/core/dataset.py`: Dataset loading from cache/files
+- `src/trainer/core/trainer.py`: Complete training loop integration
 
 ## Troubleshooting
 

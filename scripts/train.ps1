@@ -2,10 +2,7 @@
 # Auto-detects ROCm configuration and starts training
 
 param(
-    [string]$Config = "configs/wan_i2v_14b.toml",
-    [switch]$Quick,
-    [switch]$Clean,
-    [switch]$Resume
+    [string]$Config = "configs/wan_i2v_14b.toml"
 )
 
 $ErrorActionPreference = "Stop"
@@ -108,88 +105,14 @@ if (-not (Test-Path $Config)) {
     exit 1
 }
 
-# Clean and rebuild cache if requested
-if ($Clean) {
-    Write-Host "`nCleaning and rebuilding cache..." -ForegroundColor Yellow
-    
-    # Try to read cache_dir from config file
-    $cacheDir = $null
-    try {
-        # Read config file and extract cache_dir
-        $configContent = Get-Content $Config -Raw
-        if ($configContent -match 'cache_dir\s*=\s*"([^"]+)"') {
-            $cacheDir = $matches[1]
-        } elseif ($configContent -match "cache_dir\s*=\s*'([^']+)'") {
-            $cacheDir = $matches[1]
-        } elseif ($configContent -match 'cache_dir\s*=\s*([^\s\n]+)') {
-            $cacheDir = $matches[1].Trim('"', "'")
-        }
-        
-        # Resolve relative paths
-        if ($cacheDir -and -not [System.IO.Path]::IsPathRooted($cacheDir)) {
-            $cacheDir = Join-Path $PWD $cacheDir
-        }
-    } catch {
-        Write-Host "WARNING: Could not parse config file for cache_dir: $_" -ForegroundColor Yellow
-    }
-    
-    # Default cache directory if not found in config
-    if (-not $cacheDir) {
-        $cacheDir = "./cache"
-    }
-    
-    # Remove cache directory if it exists
-    if (Test-Path $cacheDir) {
-        Write-Host "  Removing cache directory: $cacheDir" -ForegroundColor Yellow
-        try {
-            Remove-Item -Recurse -Force $cacheDir
-            Write-Host "  Cache directory removed successfully" -ForegroundColor Green
-        } catch {
-            Write-Host "  WARNING: Failed to remove cache directory: $_" -ForegroundColor Yellow
-            Write-Host "  You may need to manually delete: $cacheDir" -ForegroundColor Yellow
-        }
-    } else {
-        Write-Host "  Cache directory does not exist: $cacheDir" -ForegroundColor Cyan
-    }
-    
-    # Rebuild cache using cache_latents.ps1
-    Write-Host "`nRebuilding cache..." -ForegroundColor Cyan
-    $cacheScript = Join-Path $PSScriptRoot "cache_latents.ps1"
-    if (Test-Path $cacheScript) {
-        Write-Host "  Running cache_latents.ps1..." -ForegroundColor Cyan
-        & $cacheScript -Config $Config -CacheDir $cacheDir
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "`nWARNING: Cache rebuilding failed with exit code $LASTEXITCODE" -ForegroundColor Yellow
-            Write-Host "Training will continue, but cache will be built on-the-fly (slower)" -ForegroundColor Yellow
-            Write-Host "You can manually rebuild cache later with: .\scripts\cache_latents.ps1 -Config $Config -CacheDir $cacheDir" -ForegroundColor Yellow
-        } else {
-            Write-Host "  Cache rebuilt successfully!" -ForegroundColor Green
-        }
-    } else {
-        Write-Host "  WARNING: cache_latents.ps1 not found at $cacheScript" -ForegroundColor Yellow
-        Write-Host "  Cache will be built on-the-fly during training (slower)" -ForegroundColor Yellow
-    }
-}
-
 # Run training
 Write-Host "`nStarting training..." -ForegroundColor Cyan
-if ($Quick) {
-    Write-Host "Quick mode enabled: training on 10 images for 100 steps" -ForegroundColor Yellow
-}
 $trainScript = Join-Path $PSScriptRoot "..\src\trainer\__main__.py"
 if (Test-Path $trainScript) {
-    $trainArgs = @("--config", $Config)
-    if ($Quick) {
-        $trainArgs += "--quick"
-    }
-    if ($Resume) {
-        $trainArgs += "--resume"
-        Write-Host "Resume mode enabled: will load latest checkpoint" -ForegroundColor Yellow
-    }
     if ($useUv) {
-        uv run python $trainScript $trainArgs
+        uv run python $trainScript --config $Config
     } else {
-        python $trainScript $trainArgs
+        python $trainScript --config $Config
     }
     if ($LASTEXITCODE -ne 0) {
         Write-Host "`nERROR: Training failed with exit code $LASTEXITCODE" -ForegroundColor Red

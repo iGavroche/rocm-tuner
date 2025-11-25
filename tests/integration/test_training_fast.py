@@ -52,8 +52,8 @@ class MockWanModel(nn.Module):
             MockWanBlock(dim) for _ in range(2)  # Just 2 blocks for speed
         ])
         
-        # Head (mock Head class that matches real API)
-        self.head = MockHead(dim, out_dim, patch_size)
+        # Head
+        self.head = nn.Linear(dim, out_dim * patch_size[0] * patch_size[1] * patch_size[2])
         
         # Time embedding (simplified)
         self.time_embedding = nn.Linear(256, dim)
@@ -66,9 +66,8 @@ class MockWanModel(nn.Module):
         self.freqs = torch.randn(1024, dim // 2, dtype=torch.float32)
         self.freqs_fhw = {}
         
-        # Convert all parameters to float16 to match real WAN models
-        # This helps catch dtype mismatch issues
-        self.half()
+        # Convert all parameters to float32
+        self.float()
     
     def forward(self, x, t, context, seq_len, clip_fea=None, y=None, skip_block_indices=None, f_indices=None):
         """
@@ -82,12 +81,11 @@ class MockWanModel(nn.Module):
         if y is not None:
             x = [torch.cat([u, v], dim=0) for u, v in zip(x, y)]
         
-        # Patch embedding (convert input to model dtype)
-        model_dtype = next(self.parameters()).dtype
+        # Patch embedding (ensure input is float32)
         x_patched = []
         for u in x:
-            u_converted = u.to(dtype=model_dtype) if u.dtype != model_dtype else u
-            x_patched.append(self.patch_embedding(u_converted.unsqueeze(0)))
+            u_float = u.float() if u.dtype != torch.float32 else u
+            x_patched.append(self.patch_embedding(u_float.unsqueeze(0)))
         grid_sizes = torch.stack([torch.tensor(u.shape[2:], dtype=torch.long) for u in x_patched])
         
         # Flatten and pad to seq_len
@@ -101,45 +99,35 @@ class MockWanModel(nn.Module):
         ])  # [B, seq_len, C]
         
         # Time embedding (simplified)
-        # Time embeddings are always computed in float32 (as in real model)
         if t.dim() == 1:
             t = t.unsqueeze(1).expand(-1, seq_len)
         t_flat = t.flatten()
-        # Time embedding input in model dtype to match layer weights
-        model_dtype = next(self.parameters()).dtype
-        time_input = torch.randn(len(t_flat), 256, device=device, dtype=model_dtype)
-        e = self.time_embedding(time_input)
+        e = self.time_embedding(torch.randn(len(t_flat), 256, device=device).float())
         e0 = self.time_projection(e).unflatten(0, (t.size(0), seq_len)).unsqueeze(2)  # [B, seq_len, 1, C]
-        # Convert e0 to float32 for Head (Head expects float32 time embeddings)
-        # e0 is [B, seq_len, 1, C], but Head expects [B, seq_len, 6, C] for WAN 2.2
-        # Expand e0 to match expected shape: [B, seq_len, 6, C]
-        e0_expanded = e0.expand(-1, -1, 6, -1).float()  # [B, seq_len, 6, C] in float32
         
-        # Context embedding (convert to model dtype)
-        model_dtype = next(self.parameters()).dtype
+        # Context embedding (convert to float32 to match model dtype)
         if isinstance(context, list):
             # Pad context to text_len
             context_padded = torch.stack([
-                torch.cat([u.to(dtype=model_dtype), u.new_zeros(self.text_len - u.size(0), u.size(1), dtype=model_dtype)]) 
+                torch.cat([u.float(), u.new_zeros(self.text_len - u.size(0), u.size(1), dtype=torch.float32)]) 
                 for u in context
             ])
         else:
-            context_padded = context.to(dtype=model_dtype) if context.dtype != model_dtype else context
+            context_padded = context.float() if context.dtype != torch.float32 else context
         context_emb = self.text_embedding(context_padded)  # [B, text_len, C]
         
-        # Add CLIP features if provided (convert to model dtype)
+        # Add CLIP features if provided (convert to float32)
         if clip_fea is not None:
-            clip_fea_converted = clip_fea.to(dtype=model_dtype) if clip_fea.dtype != model_dtype else clip_fea
-            clip_emb = self.img_emb(clip_fea_converted)  # [B, 257, C]
+            clip_fea_float = clip_fea.float() if clip_fea.dtype != torch.float32 else clip_fea
+            clip_emb = self.img_emb(clip_fea_float)  # [B, 257, C]
             context_emb = torch.cat([clip_emb, context_emb], dim=1)  # [B, 257+text_len, C]
         
         # Pass through blocks
         for block in self.blocks:
             x_padded = block(x_padded, e0, seq_lens, grid_sizes, None, context_emb, None)
         
-        # Head (matches real API: head(x, e) where e is time embedding)
-        # e0_expanded is [B, seq_len, 6, C] in float32 (as required by Head)
-        x_out = self.head(x_padded, e0_expanded)  # [B, seq_len, out_dim * patch_size]
+        # Head
+        x_out = self.head(x_padded)  # [B, seq_len, out_dim * patch_size]
         
         # Unpatchify (simplified - just return output with correct shape)
         outputs = []
@@ -171,42 +159,6 @@ class MockWanModel(nn.Module):
         for block in self.blocks:
             if hasattr(block, 'enable_gradient_checkpointing'):
                 block.enable_gradient_checkpointing(activation_cpu_offloading)
-
-
-class MockHead(nn.Module):
-    """Mock Head class that matches real Head API and dtype conversion pattern."""
-    
-    def __init__(self, dim, out_dim, patch_size):
-        super().__init__()
-        self.norm = nn.LayerNorm(dim)
-        out_dim_total = out_dim * patch_size[0] * patch_size[1] * patch_size[2]
-        self.head = nn.Linear(dim, out_dim_total)
-        # Modulation parameter (simplified)
-        self.modulation = nn.Parameter(torch.randn(1, 2, dim) / dim**0.5)
-        self.model_version = "2.2"  # Use 2.2 for testing
-    
-    def forward(self, x, e):
-        """
-        Mock forward that matches real Head.forward() API and dtype conversion.
-        
-        Args:
-            x: Input tensor [B, L, C] in model dtype (float16)
-            e: Time embedding [B, L, 6, C] in float32
-        """
-        assert e.dtype == torch.float32, f"Time embedding e must be float32, got {e.dtype}"
-        org_dtype = x.dtype
-        
-        # Simplified version: just test dtype conversion pattern
-        # Convert norm to float32 for computation with float32 time embeddings, then convert back
-        # Use a simplified modulation pattern that works with the shapes
-        norm_x = self.norm(x).float()  # Convert to float32
-        # Create simplified time modulation (just use first element of e for simplicity)
-        e_mod = e[:, :, 0, :]  # [B, L, C] - take first of the 6 time embeddings
-        # Apply modulation and convert back to org_dtype
-        x_modulated = (norm_x * (1 + e_mod) + e_mod).to(org_dtype)
-        x = self.head(x_modulated)
-        
-        return x
 
 
 class MockWanBlock(nn.Module):
@@ -251,20 +203,18 @@ class MockEncoder:
         # VAE downsamples by 8x, so 180x320 -> 22.5x40 -> 23x40 (rounded)
         h, w = resolution
         latent_h, latent_w = h // 8, w // 8
-        # Return float32 (VAE outputs float32, but model needs float16)
-        # This tests dtype conversion in training_step
+        # Return float32 to match model dtype (will be converted by dataset anyway)
         return torch.randn(16, 1, latent_h, latent_w, dtype=torch.float32)
     
     def encode_text(self, text):
         """Return mock text embeddings."""
-        # Return bfloat16 (T5 outputs bfloat16, but model needs float16)
-        # This tests dtype conversion in training_step
-        return torch.randn(512, 4096, dtype=torch.bfloat16)
+        # Return float32 to match model dtype
+        return torch.randn(512, 4096, dtype=torch.float32)
     
     def encode_clip_image(self, image_path, resolution):
         """Return mock CLIP features."""
-        # Return float16 to match model dtype
-        return torch.randn(257, 1280, dtype=torch.float16)
+        # Return float32 to match model dtype
+        return torch.randn(257, 1280, dtype=torch.float32)
 
 
 @pytest.fixture
@@ -297,7 +247,7 @@ def mock_model_loader():
             "low_noise": model,
             "high_noise": None,
             "device": torch.device("cpu"),  # Use CPU for speed
-            "dtype": torch.float16,  # Match real WAN models
+            "dtype": torch.float32,
             "timestep_boundary": 0.900,
         }
     

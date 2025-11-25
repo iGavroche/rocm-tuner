@@ -1,0 +1,30 @@
+# WAN 2.2 i2v Dataset Configuration
+# Based on parent project format, adapted for wan-i2v-trainer paths
+
+[[datasets]]
+# Image/video directory - points to data/ folder in this project
+# Data copied from parent project's myface/ directory for testing
+image_directory = "./data"
+# Caption file extension
+caption_extension = ".txt"
+# Number of times to repeat each item during training
+num_repeats = 5
+# Batch size for training
+batch_size = 1
+# Resolution for training (height, width) - matches WAN 2.2 i2v default
+resolution = [720, 1280]
+# Enable bucket resizing (for variable resolution training)
+enable_bucket = true
+# Don't upscale images/videos smaller than target resolution
+bucket_no_upscale = true
+
+# Optional: Add more dataset entries for multiple data sources
+# [[datasets]]
+# image_directory = "./data/additional_data"
+# caption_extension = ".txt"
+# num_repeats = 3
+# batch_size = 1
+# resolution = [720, 1280]
+# enable_bucket = true
+# bucket_no_upscale = true
+

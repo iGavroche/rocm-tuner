@@ -1,131 +1,291 @@
 """
-GPU driver crash detection and monitoring.
+GPU Driver crash detection and monitoring.
 
-Detects driver crashes/recovery events during training.
+Detects driver crashes by monitoring CUDA/ROCm availability and responsiveness.
 """
 
 import logging
 import torch
-from typing import Dict, Optional, List
+import time
+import json
+from pathlib import Path
+from typing import Dict, List, Optional
+from collections import deque
 from datetime import datetime
 
 logger = logging.getLogger(__name__)
 
 
 class DriverMonitor:
-    """Monitor GPU driver for crashes and recovery events."""
+    """
+    Monitors GPU driver status for crashes and recoveries.
     
-    def __init__(self):
+    Detects crashes by:
+    1. Checking CUDA/ROCm availability
+    2. Testing driver responsiveness with simple operations
+    3. Monitoring for sudden unavailability
+    4. Tracking recovery events
+    """
+    
+    def __init__(self, check_interval: float = 1.0, log_file: Optional[str] = None):
+        """
+        Initialize driver monitor.
+        
+        Args:
+            check_interval: Minimum time between checks (seconds)
+            log_file: Optional path to log file for crash history
+        """
+        self.check_interval = check_interval
+        self.last_check_time = time.time()
         self.crash_count = 0
         self.recovery_count = 0
-        self.last_device_check = None
-        self.device_history = []
-        self.crash_events = []
+        self.crash_history: List[Dict] = []
+        self.is_crashed = False
+        self.last_known_good = time.time()
+        self.log_file = log_file
         
-    def check_driver_status(self) -> Dict:
+        # Track recent CUDA operations for crash detection
+        self.recent_operations = deque(maxlen=10)
+        self.operation_timeout = 5.0  # Seconds to wait for operation
+        
+        # Initialize log file if provided
+        if self.log_file:
+            log_path = Path(self.log_file)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            # Write header
+            with open(log_path, 'w') as f:
+                f.write(f"# Driver Crash Log - Started {datetime.now().isoformat()}\n")
+                f.write(f"# Format: timestamp, type, message, details\n\n")
+        
+    def check_driver_status(self, force: bool = False) -> Dict:
         """
-        Check if GPU driver is responsive and detect crashes.
+        Check the GPU driver status.
         
+        Args:
+            force: Force check even if interval hasn't passed
+            
         Returns:
-            Dictionary with driver status information
+            Dictionary with status information
         """
+        current_time = time.time()
+        
+        # Rate limit checks
+        if not force and (current_time - self.last_check_time) < self.check_interval:
+            return self._get_last_status()
+        
+        self.last_check_time = current_time
+        
         status = {
-            "is_available": False,
-            "is_responsive": False,
-            "device_name": None,
-            "crash_detected": False,
-            "recovery_detected": False,
-            "error": None
+            "timestamp": current_time,
+            "is_crashed": False,
+            "is_recovered": False,
+            "message": "Driver is healthy",
+            "cuda_available": False,
+            "driver_responsive": False,
         }
         
-        if not torch.cuda.is_available():
-            status["error"] = "CUDA/ROCm not available"
+        # Check 1: CUDA/ROCm availability
+        cuda_available = torch.cuda.is_available()
+        status["cuda_available"] = cuda_available
+        
+        if not cuda_available:
+            # Driver definitely crashed or not available
+            if not self.is_crashed:
+                # New crash detected
+                self.crash_count += 1
+                self.is_crashed = True
+                status["is_crashed"] = True
+                status["message"] = "GPU driver crash detected: CUDA/ROCm not available"
+                crash_entry = {
+                    "timestamp": current_time,
+                    "type": "unavailable",
+                    "message": "CUDA/ROCm became unavailable"
+                }
+                self.crash_history.append(crash_entry)
+                logger.error(f"[DRIVER CRASH #{self.crash_count}] CUDA/ROCm not available at {current_time:.2f}")
+                self._log_crash_to_file(crash_entry)
             return status
         
-        status["is_available"] = True
-        
+        # Check 2: Driver responsiveness (try simple operation)
         try:
-            # Try to get device properties (will fail if driver crashed)
-            device = torch.device("cuda:0")
-            props = torch.cuda.get_device_properties(device)
-            status["device_name"] = props.name
+            # Try a simple CUDA operation with timeout
+            test_tensor = torch.zeros(1, device="cuda:0")
+            _ = test_tensor + 1  # Simple operation
+            del test_tensor
             
-            # Try a simple operation to check responsiveness
-            test_tensor = torch.zeros(10, device=device)
-            result = test_tensor.sum()
-            if result.item() == 0:
-                status["is_responsive"] = True
-            else:
-                status["error"] = "Device operation returned unexpected result"
-                
-        except RuntimeError as e:
-            # Driver crash or device error
-            error_msg = str(e)
-            if "driver" in error_msg.lower() or "device" in error_msg.lower():
-                status["crash_detected"] = True
-                self.crash_count += 1
-                self.crash_events.append({
-                    "timestamp": datetime.now().isoformat(),
-                    "error": error_msg
-                })
-                logger.error(f"GPU driver crash detected: {error_msg}")
-            status["error"] = error_msg
-        except Exception as e:
-            status["error"] = str(e)
-            logger.warning(f"Unexpected error checking driver status: {e}")
-        
-        # Check for recovery (device was unavailable, now available)
-        current_check = {
-            "timestamp": datetime.now().isoformat(),
-            "is_available": status["is_available"],
-            "is_responsive": status["is_responsive"]
-        }
-        
-        if self.last_device_check is not None:
-            was_unavailable = not self.last_device_check["is_available"] or not self.last_device_check["is_responsive"]
-            is_now_available = status["is_available"] and status["is_responsive"]
+            # If we get here, driver is responsive
+            status["driver_responsive"] = True
             
-            if was_unavailable and is_now_available:
-                status["recovery_detected"] = True
+            # Check if we just recovered from a crash
+            if self.is_crashed:
                 self.recovery_count += 1
-                logger.warning(f"GPU driver recovery detected (crash #{self.recovery_count})")
-        
-        self.last_device_check = current_check
-        self.device_history.append(current_check)
-        
-        # Keep only last 100 checks
-        if len(self.device_history) > 100:
-            self.device_history = self.device_history[-100:]
+                self.is_crashed = False
+                status["is_recovered"] = True
+                status["message"] = f"GPU driver recovered (crash #{self.crash_count})"
+                recovery_time = current_time - self.last_known_good
+                logger.warning(
+                    f"[DRIVER RECOVERY #{self.recovery_count}] "
+                    f"Driver recovered after {recovery_time:.2f}s. "
+                    f"Total crashes: {self.crash_count}"
+                )
+                recovery_entry = {
+                    "timestamp": current_time,
+                    "type": "recovery",
+                    "downtime": recovery_time,
+                    "message": f"Driver recovered after {recovery_time:.2f}s"
+                }
+                self.crash_history.append(recovery_entry)
+                self._log_crash_to_file(recovery_entry)
+            
+            self.last_known_good = current_time
+            
+        except RuntimeError as e:
+            # Driver operation failed - likely crash
+            if not self.is_crashed:
+                self.crash_count += 1
+                self.is_crashed = True
+                status["is_crashed"] = True
+                status["message"] = f"GPU driver crash detected: {str(e)}"
+                crash_entry = {
+                    "timestamp": current_time,
+                    "type": "runtime_error",
+                    "error": str(e),
+                    "message": f"CUDA operation failed: {e}"
+                }
+                self.crash_history.append(crash_entry)
+                logger.error(f"[DRIVER CRASH #{self.crash_count}] Runtime error: {e}")
+                self._log_crash_to_file(crash_entry)
+            else:
+                # Still crashed
+                status["is_crashed"] = True
+                status["message"] = f"GPU driver still crashed: {str(e)}"
+                
+        except Exception as e:
+            # Unexpected error - log it
+            logger.warning(f"Unexpected error during driver check: {e}")
+            status["message"] = f"Driver check error: {str(e)}"
         
         return status
     
-    def get_crash_stats(self) -> Dict:
-        """Get driver crash statistics."""
+    def check_after_operation(self, operation_name: str = "unknown") -> Optional[Dict]:
+        """
+        Check driver status after a GPU operation.
+        
+        This should be called after any significant GPU operation to catch
+        crashes that happen during operations.
+        
+        Args:
+            operation_name: Name of the operation that just completed
+            
+        Returns:
+            Status dict if crash detected, None otherwise
+        """
+        try:
+            # Quick check: try a simple operation
+            test = torch.zeros(1, device="cuda:0")
+            del test
+            return None  # Driver is fine
+        except RuntimeError as e:
+            # Driver crashed during operation
+            if not self.is_crashed:
+                self.crash_count += 1
+                self.is_crashed = True
+                crash_info = {
+                    "timestamp": time.time(),
+                    "type": "operation_crash",
+                    "operation": operation_name,
+                    "error": str(e),
+                    "message": f"Driver crashed during {operation_name}: {e}"
+                }
+                self.crash_history.append(crash_info)
+                logger.error(
+                    f"[DRIVER CRASH #{self.crash_count}] "
+                    f"Crash during {operation_name}: {e}"
+                )
+                self._log_crash_to_file(crash_info)
+                return {
+                    "is_crashed": True,
+                    "message": f"Driver crashed during {operation_name}",
+                    "error": str(e),
+                    "operation": operation_name
+                }
+        except Exception:
+            # Driver not available
+            if not self.is_crashed:
+                self.crash_count += 1
+                self.is_crashed = True
+                logger.error(f"[DRIVER CRASH #{self.crash_count}] Driver unavailable after {operation_name}")
+        return None
+    
+    def _get_last_status(self) -> Dict:
+        """Get last known status without checking."""
+        return {
+            "timestamp": self.last_check_time,
+            "is_crashed": self.is_crashed,
+            "message": "Using cached status (rate limited)",
+        }
+    
+    def get_stats(self) -> Dict:
+        """
+        Get driver monitoring statistics.
+        
+        Returns:
+            Dictionary with crash/recovery statistics
+        """
         return {
             "total_crashes": self.crash_count,
             "total_recoveries": self.recovery_count,
-            "crash_events": self.crash_events[-10:],  # Last 10 crashes
-            "device_history": self.device_history[-20:]  # Last 20 checks
+            "is_currently_crashed": self.is_crashed,
+            "last_10_crashes": self.crash_history[-10:],
+            "crash_rate": self.crash_count / max(1, (time.time() - self.last_known_good) / 3600) if self.last_known_good > 0 else 0,
         }
     
-    def suggest_recovery(self) -> List[str]:
-        """Suggest recovery strategies based on crash history."""
-        suggestions = []
-        
-        if self.crash_count > 0:
-            suggestions.append("GPU driver crashes detected - training may be affected")
-            suggestions.append("Consider reducing batch size to lower memory pressure")
-            suggestions.append("Enable CPU fallback for critical operations")
-            suggestions.append("Check Windows Event Viewer for driver crash logs")
-            suggestions.append("Update GPU drivers if crashes persist")
-            suggestions.append("Consider using CPU encoding for VAE to avoid crashes")
-        
-        return suggestions
+    def _log_crash_to_file(self, entry: Dict):
+        """Log crash/recovery entry to file."""
+        if self.log_file:
+            try:
+                with open(self.log_file, 'a') as f:
+                    timestamp_str = datetime.fromtimestamp(entry.get('timestamp', time.time())).isoformat()
+                    entry_type = entry.get('type', 'unknown')
+                    message = entry.get('message', '')
+                    details = json.dumps({k: v for k, v in entry.items() if k not in ['timestamp', 'type', 'message']})
+                    f.write(f"{timestamp_str},{entry_type},{message},{details}\n")
+            except Exception as e:
+                logger.warning(f"Failed to write crash log to file: {e}")
+    
+    def log_summary(self):
+        """Log a summary of driver status."""
+        stats = self.get_stats()
+        logger.info("=" * 60)
+        logger.info("GPU Driver Monitoring Summary")
+        logger.info("=" * 60)
+        logger.info(f"Total crashes detected: {stats['total_crashes']}")
+        logger.info(f"Total recoveries: {stats['total_recoveries']}")
+        logger.info(f"Currently crashed: {stats['is_currently_crashed']}")
+        if stats['last_10_crashes']:
+            logger.info("Recent crashes:")
+            for crash in stats['last_10_crashes']:
+                logger.info(f"  - {crash.get('message', 'Unknown crash')} at {crash.get('timestamp', 0):.2f}")
+        if self.log_file:
+            logger.info(f"Crash log saved to: {self.log_file}")
+        logger.info("=" * 60)
 
 
-def get_driver_monitor() -> DriverMonitor:
-    """Get singleton driver monitor instance."""
+def get_driver_monitor(check_interval: float = 1.0, log_file: Optional[str] = None) -> DriverMonitor:
+    """
+    Get singleton instance of DriverMonitor.
+    
+    Args:
+        check_interval: Minimum time between checks (seconds)
+        log_file: Optional path to log file for crash history
+        
+    Returns:
+        DriverMonitor instance
+    """
     if not hasattr(get_driver_monitor, "_instance"):
-        get_driver_monitor._instance = DriverMonitor()
+        get_driver_monitor._instance = DriverMonitor(check_interval=check_interval, log_file=log_file)
+    elif log_file and not get_driver_monitor._instance.log_file:
+        # Update log file if not set
+        get_driver_monitor._instance.log_file = log_file
     return get_driver_monitor._instance
 

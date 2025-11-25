@@ -7,10 +7,10 @@ In a full implementation, it would integrate with the actual WAN training code.
 
 import logging
 import torch
-from accelerate import Accelerator
-from typing import Dict, Optional
 from pathlib import Path
 from tqdm import tqdm
+from accelerate import Accelerator
+from typing import Dict, Optional
 from ..rocm.tensor_safety import validate_batch
 from ..rocm.memory_manager import get_memory_manager
 from ..diagnostics.health_check import get_health_monitor
@@ -18,6 +18,7 @@ from ..diagnostics.corruption_detector import get_corruption_detector
 from ..diagnostics.driver_monitor import get_driver_monitor
 from ..precision.fp16_handler import get_fp16_handler
 from ..precision.auto_detector import get_precision_detector
+from ..sampling import run_sampling_at_checkpoint
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +37,10 @@ class WANTrainer:
         self.memory_manager = get_memory_manager()
         self.health_monitor = get_health_monitor()
         self.corruption_detector = get_corruption_detector()
-        self.driver_monitor = get_driver_monitor()
+        # Setup driver monitor with log file
+        output_dir = config.get("output_dir", "./output")
+        log_file = str(Path(output_dir) / "driver_crashes.log")
+        self.driver_monitor = get_driver_monitor(check_interval=0.5, log_file=log_file)  # Check every 0.5s
         self.fp16_handler = None
         
         # Initialize accelerator with auto-detected precision if needed
@@ -44,22 +48,16 @@ class WANTrainer:
         
         # If "auto", use precision detector to determine best precision
         if mixed_precision == "auto":
-            try:
-                logger.info("Auto-detecting mixed precision...")
-                model_path = config.get("model_path")  # May be None, detector will handle it
-                precision_detector = get_precision_detector()
-                precision_config = precision_detector.get_precision_config(
-                    model_path=model_path or "",
-                    user_override=None
-                )
-                mixed_precision = precision_config.get("accelerator_mixed_precision", "no")
-                logger.info(f"Auto-detected mixed precision: {mixed_precision}")
-                if precision_config.get("reasoning"):
-                    logger.info(f"Precision reasoning: {'; '.join(precision_config['reasoning'])}")
-            except Exception as e:
-                logger.warning(f"Precision auto-detection failed: {e}, defaulting to 'no'")
-                logger.warning("This is non-fatal, training will continue with no mixed precision")
-                mixed_precision = "no"
+            model_path = config.get("model_path")  # May be None, detector will handle it
+            precision_detector = get_precision_detector()
+            precision_config = precision_detector.get_precision_config(
+                model_path=model_path or "",
+                user_override=None
+            )
+            mixed_precision = precision_config.get("accelerator_mixed_precision", "no")
+            logger.info(f"Auto-detected mixed precision: {mixed_precision}")
+            if precision_config.get("reasoning"):
+                logger.info(f"Precision reasoning: {'; '.join(precision_config['reasoning'])}")
         
         # Validate mixed_precision value
         valid_precisions = ["no", "fp16", "bf16", "fp8"]
@@ -67,22 +65,10 @@ class WANTrainer:
             logger.warning(f"Invalid mixed_precision '{mixed_precision}', defaulting to 'no'")
             mixed_precision = "no"
         
-        # Create Accelerator
-        logger.info(f"Creating Accelerator with mixed_precision={mixed_precision}")
-        try:
-            self.accelerator = Accelerator(
-                mixed_precision=mixed_precision,
-                gradient_accumulation_steps=config.get("gradient_accumulation_steps", 1),
-            )
-            logger.info("Accelerator created successfully")
-        except Exception as e:
-            logger.error(f"Failed to create Accelerator: {e}", exc_info=True)
-            raise
-        
-        # Store blocks_to_swap for later use when enabling on model
-        self.blocks_to_swap = config.get("blocks_to_swap", 20)
-        # Store max_steps for limiting training steps
-        self.max_steps = config.get("max_steps", None)
+        self.accelerator = Accelerator(
+            mixed_precision=mixed_precision,
+            gradient_accumulation_steps=config.get("gradient_accumulation_steps", 1),
+        )
         
         # Setup FP16 handler if needed
         if mixed_precision == "fp16":
@@ -93,7 +79,7 @@ class WANTrainer:
             if hasattr(self.accelerator, 'scaler') and self.accelerator.scaler is not None:
                 self.fp16_handler.configure_gradient_scaler(self.accelerator, is_rocm=is_rocm)
     
-    def train(self, model, dataset, optimizer, num_epochs: int = 1, start_epoch: int = 0, start_step: int = 0, checkpoint_path: Optional[Path] = None):
+    def train(self, model, dataset, optimizer, num_epochs: int = 1):
         """
         Main training loop.
         
@@ -102,190 +88,96 @@ class WANTrainer:
             dataset: Training dataset
             optimizer: Optimizer
             num_epochs: Number of training epochs
-            start_epoch: Starting epoch (for resume)
-            start_step: Starting step (for resume)
-            checkpoint_path: Path to checkpoint directory (if resuming)
         """
         # Pre-training health check
         if not self.health_monitor.pre_training_check():
             logger.error("Pre-training health check failed, aborting")
             return
         
-        # Validate dataset before preparing with Accelerator
-        logger.info("Validating dataset before Accelerator preparation...")
-        try:
-            dataset_len = len(dataset)
-            logger.info(f"Dataset length: {dataset_len}")
-            # Try to access first item to ensure dataset is valid
-            if dataset_len > 0:
-                sample_item = dataset[0]
-                logger.info(f"Sample dataset item keys: {list(sample_item.keys())}")
-                # Ensure all tensors are on CPU
-                for key, value in sample_item.items():
-                    if isinstance(value, torch.Tensor):
-                        if value.device.type != 'cpu':
-                            logger.warning(f"Dataset item {key} is on {value.device}, moving to CPU")
-                            sample_item[key] = value.cpu()
-        except Exception as e:
-            logger.error(f"Dataset validation failed: {e}", exc_info=True)
-            raise
-        
         # Prepare model, dataset, optimizer with accelerator
-        logger.info("Preparing model, optimizer, and dataset with Accelerator...")
-        try:
-            model, optimizer, dataset = self.accelerator.prepare(model, optimizer, dataset)
-            logger.info("Accelerator preparation completed successfully")
-        except Exception as e:
-            logger.error(f"Accelerator preparation failed: {e}", exc_info=True)
-            raise
+        model, optimizer, dataset = self.accelerator.prepare(model, optimizer, dataset)
         
-        # Load checkpoint if resuming
-        if checkpoint_path is not None:
-            checkpoint_path_obj = Path(checkpoint_path) if not isinstance(checkpoint_path, Path) else checkpoint_path
-            if checkpoint_path_obj.exists():
-                logger.info(f"Resume mode: loading checkpoint from {checkpoint_path_obj}")
-                try:
-                    loaded_epoch, loaded_step = self.load_checkpoint(checkpoint_path_obj, model, optimizer)
-                    # Use loaded values to ensure consistency
-                    # When checkpoint is saved at step N, it means we completed step N
-                    # So we should resume from step N+1
-                    start_epoch = loaded_epoch
-                    start_step = loaded_step + 1
-                    logger.info(f"Checkpoint was at epoch {loaded_epoch}, step {loaded_step}")
-                    logger.info(f"Resuming training from epoch {start_epoch}, step {start_step}")
-                except Exception as e:
-                    logger.error(f"Failed to load checkpoint: {e}", exc_info=True)
-                    logger.warning("Starting from beginning instead")
-                    start_epoch = 0
-                    start_step = 0
-            else:
-                logger.warning(f"Checkpoint path does not exist: {checkpoint_path_obj}")
-                logger.warning("Starting from beginning instead")
-                start_epoch = 0
-                start_step = 0
-        elif start_epoch > 0 or start_step > 0:
-            logger.warning(f"Checkpoint path not provided but start_epoch={start_epoch}, start_step={start_step}")
-            logger.warning("Starting from beginning instead")
-            start_epoch = 0
-            start_step = 0
-        
-        logger.info("Starting training...")
-        logger.info("Press Ctrl+C to gracefully stop training and save checkpoint")
+        tqdm.write("Starting training...")
+        tqdm.write("Press Ctrl+C to gracefully stop training and save checkpoint")
         
         try:
             # Get dataset length for progress tracking
             dataset_len = len(dataset)
-            logger.info(f"Dataset contains {dataset_len} items")
+            tqdm.write(f"Dataset contains {dataset_len} items")
             
-            # Check if max_steps is set
-            if self.max_steps is not None:
-                logger.info(f"Training limited to {self.max_steps} steps (quick mode)")
-            
-            for epoch in range(start_epoch, num_epochs):
-                logger.info(f"="*60)
-                logger.info(f"Epoch {epoch + 1}/{num_epochs}")
-                logger.info(f"="*60)
+            for epoch in range(num_epochs):
+                tqdm.write(f"\n{'='*60}")
+                tqdm.write(f"Epoch {epoch + 1}/{num_epochs}")
+                tqdm.write(f"{'='*60}")
                 
                 try:
                     import time
                     epoch_start_time = time.time()
                     last_batch_time = time.time()
                     
-                    # Determine total steps for progress bar
-                    total_steps = min(dataset_len, self.max_steps) if self.max_steps else dataset_len
-                    
-                    # Skip steps if resuming (only for the first epoch we're resuming)
-                    initial_step = start_step if epoch == start_epoch else 0
-                    if initial_step > 0:
-                        logger.info(f"Resuming: skipping first {initial_step} steps in epoch {epoch + 1}")
-                        logger.info(f"Will start processing from step {initial_step}")
-                    
-                    # Create progress bar with custom format
+                    # Create progress bar for this epoch
                     pbar = tqdm(
                         enumerate(dataset),
-                        total=total_steps,
-                        initial=initial_step,
+                        total=dataset_len,
                         desc=f"Epoch {epoch + 1}/{num_epochs}",
                         unit="step",
-                        ncols=120,
-                        bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}] {postfix}",
                         leave=True,
+                        ncols=120,
+                        bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}] {postfix}'
                     )
                     
-                    losses = []
-                    
                     for step, batch in pbar:
-                        # Skip steps if resuming (only for the first epoch we're resuming)
-                        if epoch == start_epoch and step < start_step:
-                            # Skip this batch, don't process it - just continue to next iteration
-                            # tqdm will automatically update the progress bar
-                            continue
-                        
-                        # Check if we've reached max_steps
-                        if self.max_steps is not None and step >= self.max_steps:
-                            pbar.set_description(f"Epoch {epoch + 1}/{num_epochs} (max_steps reached)")
-                            break
-                        
                         batch_received_time = time.time()
                         time_since_last = batch_received_time - last_batch_time
                         if time_since_last > 5.0:
-                            logger.warning(f"Delay of {time_since_last:.2f}s between batches at step {step}")
+                            tqdm.write(f"⚠ Delay of {time_since_last:.2f}s between batches at step {step}")
                         last_batch_time = batch_received_time
                         
                         step_start_time = time.time()
                         
-                        # Check driver status periodically (every 10 steps)
-                        if step % 10 == 0:
-                            driver_status = self.driver_monitor.check_driver_status()
-                            if driver_status.get("crash_detected"):
-                                logger.error(f"GPU driver crash detected at step {step}!")
-                                crash_stats = self.driver_monitor.get_crash_stats()
-                                logger.error(f"Total crashes: {crash_stats['total_crashes']}")
-                                suggestions = self.driver_monitor.suggest_recovery()
-                                for suggestion in suggestions:
-                                    logger.warning(f"  - {suggestion}")
-                            elif driver_status.get("recovery_detected"):
-                                logger.warning(f"GPU driver recovery detected at step {step}")
-                        
                         # Check batch for corruption (fast check only)
                         is_valid, diagnostics = self.corruption_detector.check_batch(batch, step=step)
                         if not is_valid:
-                            logger.error(f"Skipping corrupted batch at step {step}")
+                            tqdm.write(f"❌ Skipping corrupted batch at step {step}")
                             pbar.update(1)
                             continue
                         
                         # Training step (can be interrupted)
                         try:
-                            loss = self.training_step(model, batch, optimizer, step=step)
+                            loss = self.training_step(model, batch, optimizer)
                             step_time = time.time() - step_start_time
-                            loss_value = loss.item()
-                            losses.append(loss_value)
                             
                             # Calculate it/s and ETA
                             it_per_sec = 1.0 / step_time if step_time > 0 else 0
                             
-                            # Update progress bar with current stats
-                            avg_loss = sum(losses[-10:]) / len(losses[-10:]) if losses else loss_value  # Rolling average of last 10
+                            # Update progress bar with current metrics
                             pbar.set_postfix({
-                                'loss': f'{loss_value:.4f}',
-                                'avg_loss': f'{avg_loss:.4f}',
+                                'loss': f'{loss.item():.4f}',
                                 'it/s': f'{it_per_sec:.3f}',
+                                'time': f'{step_time:.2f}s'
                             })
-                            pbar.refresh()  # Force update
                             
                         except KeyboardInterrupt:
+                            tqdm.write(f"\n⚠ Training interrupted at epoch {epoch + 1}, step {step + 1}")
                             pbar.close()
-                            logger.info(f"\nTraining interrupted at epoch {epoch + 1}, step {step + 1}")
                             raise
                         
                         # Check model output for corruption
                         if torch.isnan(loss) or torch.isinf(loss):
-                            logger.error(f"NaN/Inf loss at step {step + 1}, skipping")
+                            tqdm.write(f"❌ NaN/Inf loss at step {step + 1}, skipping")
                             pbar.update(1)
                             continue
                         
                         # Periodic health monitoring
                         self.health_monitor.monitor_during_training(step, interval=100)
+                        
+                        # Periodic driver status check (every 10 steps)
+                        if step % 10 == 0:
+                            driver_status = self.driver_monitor.check_driver_status()
+                            if driver_status.get("is_crashed"):
+                                tqdm.write(f"🚨 [DRIVER CRASH] Driver crashed at step {step}: {driver_status.get('message')}")
+                            elif driver_status.get("is_recovered"):
+                                tqdm.write(f"✅ [DRIVER RECOVERY] Driver recovered at step {step}")
                         
                         # Periodic memory cleanup (more frequent for large sequences)
                         if step % 10 == 0:
@@ -293,27 +185,37 @@ class WANTrainer:
                             if torch.cuda.is_available():
                                 torch.cuda.empty_cache()
                     
-                    # Close progress bar
+                    # Close progress bar for this epoch
                     pbar.close()
                     
                     # Epoch summary
                     epoch_time = time.time() - epoch_start_time
                     epoch_minutes = epoch_time / 60
-                    avg_it_per_sec = len(losses) / epoch_time if epoch_time > 0 and losses else 0
-                    avg_loss = sum(losses) / len(losses) if losses else 0.0
-                    logger.info(f"="*60)
-                    logger.info(f"Epoch {epoch + 1}/{num_epochs} completed in {epoch_minutes:.1f}m ({epoch_time:.1f}s)")
-                    logger.info(f"Average speed: {avg_it_per_sec:.3f} it/s")
-                    logger.info(f"Average loss: {avg_loss:.4f}")
-                    logger.info(f"="*60)
+                    avg_it_per_sec = dataset_len / epoch_time if epoch_time > 0 else 0
+                    tqdm.write(f"\n{'='*60}")
+                    tqdm.write(f"✓ Epoch {epoch + 1}/{num_epochs} completed in {epoch_minutes:.1f}m ({epoch_time:.1f}s)")
+                    tqdm.write(f"  Average speed: {avg_it_per_sec:.3f} it/s")
+                    tqdm.write(f"{'='*60}")
+                    
+                    # Run sampling after epoch if checkpoint was saved
+                    save_every_n_epochs = self.config.get("save_every_n_epochs", 1)
+                    if (epoch + 1) % save_every_n_epochs == 0:
+                        try:
+                            output_dir = self.config.get("output_dir", "./output")
+                            self._run_sampling_after_checkpoint(epoch + 1, model, output_dir)
+                        except Exception as e:
+                            tqdm.write(f"❌ Sampling failed after epoch {epoch + 1}: {e}")
+                            import traceback
+                            traceback.print_exc()
+                            # Don't fail training if sampling fails
                 except KeyboardInterrupt:
-                    logger.info(f"\nTraining interrupted during epoch {epoch + 1}")
+                    tqdm.write(f"\n⚠ Training interrupted during epoch {epoch + 1}")
                     raise
         
         except KeyboardInterrupt:
-            logger.info("\n" + "="*60)
-            logger.info("Training interrupted by user (Ctrl+C)")
-            logger.info("Saving checkpoint before exit...")
+            tqdm.write("\n" + "="*60)
+            tqdm.write("⚠ Training interrupted by user (Ctrl+C)")
+            tqdm.write("Saving checkpoint before exit...")
             # Save checkpoint at interruption point
             try:
                 self.save_checkpoint(
@@ -323,105 +225,59 @@ class WANTrainer:
                     step=step if 'step' in locals() else 0,
                     output_dir=self.config.get("output_dir", "./output"),
                 )
-                logger.info("Checkpoint saved successfully")
+                tqdm.write("✓ Checkpoint saved successfully")
             except Exception as e:
-                logger.error(f"Failed to save checkpoint: {e}")
-            logger.info("="*60)
+                tqdm.write(f"❌ Failed to save checkpoint: {e}")
+            tqdm.write("="*60)
             raise  # Re-raise to exit
         
-        logger.info("Training complete")
+        tqdm.write("\n✓ Training complete")
+        
+        # Log driver monitoring summary
+        self.driver_monitor.log_summary()
     
-    def find_latest_checkpoint(self, output_dir: str) -> Optional[tuple[Path, int, int]]:
+    def _run_sampling_after_checkpoint(self, epoch: int, model, output_dir: str):
         """
-        Find the latest checkpoint in the output directory.
+        Run sampling after a checkpoint is saved.
         
         Args:
-            output_dir: Directory to search for checkpoints
-            
-        Returns:
-            Tuple of (checkpoint_path, epoch, step) or None if no checkpoint found
+            epoch: Current epoch number
+            model: Trained model
+            output_dir: Output directory
         """
-        from pathlib import Path
-        import re
+        tqdm.write(f"\n{'='*60}")
+        tqdm.write(f"Running sampling after epoch {epoch} checkpoint")
+        tqdm.write(f"{'='*60}")
         
-        output_path = Path(output_dir)
-        if not output_path.exists():
-            return None
+        # Find the latest checkpoint
+        checkpoint_dir = Path(output_dir) / f"checkpoint-epoch-{epoch}-step-0"
+        if not checkpoint_dir.exists():
+            tqdm.write(f"⚠ Checkpoint directory not found: {checkpoint_dir}")
+            return
         
-        # Pattern: checkpoint-epoch-{epoch}-step-{step}
-        pattern = re.compile(r"checkpoint-epoch-(\d+)-step-(\d+)")
+        # Get config path from trainer config
+        config_path = self.config.get("config_path")
+        if not config_path:
+            tqdm.write("⚠ Config path not available, skipping sampling")
+            return
         
-        checkpoints = []
-        for checkpoint_dir in output_path.iterdir():
-            if not checkpoint_dir.is_dir():
-                continue
-            
-            match = pattern.match(checkpoint_dir.name)
-            if match:
-                epoch = int(match.group(1))
-                step = int(match.group(2))
-                # Check if checkpoint files exist (need both model and optimizer)
-                has_model = (checkpoint_dir / "model.safetensors").exists() or (checkpoint_dir / "pytorch_model.bin").exists()
-                has_optimizer = (checkpoint_dir / "optimizer.bin").exists() or (checkpoint_dir / "optimizer.pt").exists()
-                if has_model and has_optimizer:
-                    checkpoints.append((checkpoint_dir, epoch, step))
-                else:
-                    logger.debug(f"Skipping incomplete checkpoint {checkpoint_dir.name}: model={has_model}, optimizer={has_optimizer}")
-        
-        if not checkpoints:
-            return None
-        
-        # Sort by epoch, then step (descending)
-        checkpoints.sort(key=lambda x: (x[1], x[2]), reverse=True)
-        return checkpoints[0]
-    
-    def load_checkpoint(self, checkpoint_path: Path, model, optimizer) -> tuple[int, int]:
-        """
-        Load checkpoint state.
-        
-        Args:
-            checkpoint_path: Path to checkpoint directory
-            model: Model to load state into
-            optimizer: Optimizer to load state into
-            
-        Returns:
-            Tuple of (epoch, step) from checkpoint
-        """
-        import re
-        
-        # Parse epoch and step from checkpoint path
-        # Handle both Path objects and strings
-        checkpoint_name = checkpoint_path.name if isinstance(checkpoint_path, Path) else Path(checkpoint_path).name
-        pattern = re.compile(r"checkpoint-epoch-(\d+)-step-(\d+)")
-        match = pattern.match(checkpoint_name)
-        if not match:
-            raise ValueError(f"Invalid checkpoint path format: {checkpoint_path}")
-        
-        epoch = int(match.group(1))
-        step = int(match.group(2))
-        
+        # Run sampling
         try:
-            logger.info(f"Loading checkpoint from {checkpoint_path}")
-            logger.info(f"Checkpoint contains: epoch {epoch}, step {step}")
-            
-            # Verify checkpoint files exist before loading
-            has_model = (checkpoint_path / "model.safetensors").exists() or (checkpoint_path / "pytorch_model.bin").exists()
-            has_optimizer = (checkpoint_path / "optimizer.bin").exists() or (checkpoint_path / "optimizer.pt").exists()
-            
-            if not has_model:
-                raise FileNotFoundError(f"Model file not found in checkpoint: {checkpoint_path}")
-            if not has_optimizer:
-                raise FileNotFoundError(f"Optimizer file not found in checkpoint: {checkpoint_path}")
-            
-            logger.info("Checkpoint files verified, loading state...")
-            
-            # Load state using accelerator
-            self.accelerator.load_state(str(checkpoint_path))
-            
-            logger.info(f"Checkpoint loaded successfully")
-            return epoch, step
+            run_sampling_at_checkpoint(
+                checkpoint_path=str(checkpoint_dir),
+                config_path=config_path,
+                output_dir=output_dir,
+                prompts=None,  # Use default prompts
+                num_frames=61,
+                fps=12,
+                resolution=(256, 320),
+                num_steps=50
+            )
+            tqdm.write("✓ Sampling completed successfully")
         except Exception as e:
-            logger.error(f"Failed to load checkpoint: {e}", exc_info=True)
+            tqdm.write(f"❌ Sampling failed: {e}")
+            import traceback
+            traceback.print_exc()
             raise
     
     def save_checkpoint(self, model, optimizer, epoch: int, step: int, output_dir: str):
@@ -435,8 +291,6 @@ class WANTrainer:
             step: Current step
             output_dir: Directory to save checkpoint
         """
-        from pathlib import Path
-        
         output_path = Path(output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
         
@@ -446,12 +300,12 @@ class WANTrainer:
         
         try:
             self.accelerator.save_state(str(checkpoint_path))
-            logger.info(f"Saved checkpoint to {checkpoint_path}")
+            tqdm.write(f"✓ Saved checkpoint to {checkpoint_path}")
         except Exception as e:
-            logger.error(f"Failed to save checkpoint: {e}")
+            tqdm.write(f"❌ Failed to save checkpoint: {e}")
             raise
     
-    def training_step(self, model, batch: Dict, optimizer, step: int = 0) -> torch.Tensor:
+    def training_step(self, model, batch: Dict, optimizer) -> torch.Tensor:
         """
         Single training step.
         
@@ -459,7 +313,6 @@ class WANTrainer:
             model: Model to train
             batch: Training batch
             optimizer: Optimizer
-            step: Current training step (for logging)
         
         Returns:
             Loss value
@@ -484,7 +337,7 @@ class WANTrainer:
                     value, device, name=key
                 )
                 if not success:
-                    logger.error(f"Failed to transfer {key}: {error}")
+                    tqdm.write(f"❌ Failed to transfer {key}: {error}")
                     raise RuntimeError(f"Tensor transfer failed: {error}")
                 batch_gpu[key] = gpu_tensor
             else:
@@ -492,50 +345,15 @@ class WANTrainer:
         
         transfer_time = time.time() - transfer_start
         if transfer_time > 5.0:
-            logger.warning(f"Tensor transfer took {transfer_time:.2f}s")
+            tqdm.write(f"⚠ Tensor transfer took {transfer_time:.2f}s")
         
         # Forward pass
         # WanModel.forward() expects: x, t, context, seq_len, clip_fea=None, y=None
         # For i2v mode: in_dim=36, so x (16 channels) + y (20 channels) = 36 total
         # batch_gpu contains: latents, prompt_embeds, clip_features, caption
         
-        # Get model dtype first to ensure all tensors match model weights
-        # T5 outputs BFloat16, VAE outputs Float32, but model weights are FP16
-        base_model = model
-        if hasattr(model, 'base_model'):
-            base_model = model.base_model.model if hasattr(model.base_model, 'model') else model.base_model
-        elif hasattr(model, 'get_base_model'):
-            base_model = model.get_base_model()
-        
-        # Get expected dtype from model's text_embedding layer
-        # text_embedding is a Sequential with Linear layers, so we need to access the first Linear
-        model_dtype = None
-        if hasattr(base_model, 'text_embedding'):
-            # text_embedding is nn.Sequential(nn.Linear(...), nn.GELU(...), nn.Linear(...))
-            # Access the first Linear layer
-            if isinstance(base_model.text_embedding, torch.nn.Sequential):
-                for module in base_model.text_embedding:
-                    if isinstance(module, torch.nn.Linear) and hasattr(module, 'weight'):
-                        model_dtype = module.weight.dtype
-                        break
-            elif hasattr(base_model.text_embedding, 'weight'):
-                # Fallback: if it's not Sequential, try direct access
-                model_dtype = base_model.text_embedding.weight.dtype
-        
-        if model_dtype is None:
-            # Fallback: assume FP16 for WAN 2.2 models
-            model_dtype = torch.float16
-            logger.warning("Could not detect model dtype, defaulting to FP16")
-        else:
-            logger.debug(f"Detected model dtype: {model_dtype}")
-        
         # Get latents: [C, F, H, W] or [C, 1, H, W] for images
         latents = batch_gpu["latents"]  # [C, F, H, W] or [C, 1, H, W], C=16
-        
-        # Convert latents to model dtype (VAE outputs float32, but model needs float16)
-        if latents.dtype != model_dtype:
-            logger.debug(f"Converting latents from {latents.dtype} to {model_dtype}")
-            latents = latents.to(dtype=model_dtype)
         
         # For i2v training:
         # - x: noise latents for the video we're generating [16, F, H, W]
@@ -547,8 +365,7 @@ class WANTrainer:
         if latents.dim() == 4:
             # [C, F, H, W] or [C, 1, H, W]
             c, f, h, w = latents.shape
-            # Use model_dtype for noise latents to match model weights
-            x_noise = torch.randn(16, f, h, w, device=latents.device, dtype=model_dtype)
+            x_noise = torch.randn(16, f, h, w, device=latents.device, dtype=latents.dtype)
         else:
             raise ValueError(f"Unexpected latents shape: {latents.shape}")
         x = [x_noise]  # Noise latents [16, F, H, W]
@@ -560,10 +377,10 @@ class WANTrainer:
         # Model expects 20 channels for conditional image
         if latents.shape[0] == 16:
             # Pad with zeros or duplicate channels to get 20 channels
-            # Use model_dtype for y_padded to match model weights
+            # Option 1: Pad with zeros
             y_padded = torch.zeros(20, latents.shape[1], latents.shape[2], latents.shape[3], 
-                                 device=latents.device, dtype=model_dtype)
-            y_padded[:16] = latents  # Copy original 16 channels (already converted to model_dtype)
+                                 device=latents.device, dtype=latents.dtype)
+            y_padded[:16] = latents  # Copy original 16 channels
             # Option 2: Duplicate some channels (use first 4 channels again)
             y_padded[16:20] = latents[:4]  # Duplicate first 4 channels
         else:
@@ -572,27 +389,21 @@ class WANTrainer:
         y = [y_padded]  # Conditional image latents [20, 1, H, W]
         
         t = torch.randint(0, 1000, (1,), device=self.accelerator.device, dtype=torch.long)  # Random timestep for training
-        
-        # Get prompt embeddings and convert to model dtype
-        prompt_embeds = batch_gpu["prompt_embeds"]  # [actual_seq_len, hidden_dim]
-        
-        # Convert prompt_embeds to match model dtype (T5 outputs BFloat16, but model needs FP16)
-        if prompt_embeds.dtype != model_dtype:
-            logger.debug(f"Converting prompt_embeds from {prompt_embeds.dtype} to {model_dtype}")
-            prompt_embeds = prompt_embeds.to(dtype=model_dtype)
-        
-        context = [prompt_embeds]  # List of [actual_seq_len, hidden_dim] tensors
+        context = [batch_gpu["prompt_embeds"]]  # List of [actual_seq_len, hidden_dim] tensors
         clip_fea = batch_gpu.get("clip_features")  # Optional [257, 1280] tensor
         if clip_fea is not None:
             clip_fea = clip_fea.unsqueeze(0)  # Add batch dimension: [1, 257, 1280]
-            # Also convert clip_features to match model dtype if needed
-            if clip_fea.dtype != model_dtype:
-                logger.debug(f"Converting clip_features from {clip_fea.dtype} to {model_dtype}")
-                clip_fea = clip_fea.to(dtype=model_dtype)
         
         # PEFT wraps the model and tries to intercept forward calls with HuggingFace-style args
         # We need to access the base model or call forward directly
-        # Check if model is wrapped by PEFT (base_model already extracted above for dtype check)
+        # Check if model is wrapped by PEFT
+        base_model = model
+        if hasattr(model, 'base_model'):
+            # PEFT wraps the model, access base model
+            base_model = model.base_model.model if hasattr(model.base_model, 'model') else model.base_model
+        elif hasattr(model, 'get_base_model'):
+            # Alternative PEFT API
+            base_model = model.get_base_model()
         
         # seq_len should be the maximum sequence length for video latents (not text)
         # After patch embedding with patch_size=(1,2,2), sequence length = F * (H/2) * (W/2)
@@ -612,6 +423,12 @@ class WANTrainer:
             free = (torch.cuda.get_device_properties(device).total_memory - torch.cuda.memory_reserved(device)) / 1024**3
             logger.debug(f"Memory before forward: allocated={allocated:.2f}GB, reserved={reserved:.2f}GB, free={free:.2f}GB, seq_len={seq_len}")
         
+        # Check driver before forward pass
+        driver_status = self.driver_monitor.check_driver_status()
+        if driver_status.get("is_crashed"):
+            tqdm.write(f"🚨 [DRIVER CRASH] Driver crashed before forward pass: {driver_status.get('message')}")
+            raise RuntimeError(f"GPU driver crashed: {driver_status.get('message')}")
+        
         try:
             forward_start = time.time()
             with self.accelerator.autocast():
@@ -621,7 +438,13 @@ class WANTrainer:
             
             forward_time = time.time() - forward_start
             if forward_time > 10.0:
-                logger.warning(f"Forward pass took {forward_time:.2f}s")
+                tqdm.write(f"⚠ Forward pass took {forward_time:.2f}s")
+            
+            # Check driver after forward pass
+            crash_info = self.driver_monitor.check_after_operation("forward_pass")
+            if crash_info:
+                tqdm.write(f"🚨 [DRIVER CRASH] Driver crashed during forward pass: {crash_info.get('message')}")
+                raise RuntimeError(f"GPU driver crashed during forward pass: {crash_info.get('message')}")
             
             # Check output for corruption
             check_start = time.time()
@@ -655,7 +478,7 @@ class WANTrainer:
                 loss = loss.float()
             check_time = time.time() - check_start
             if check_time > 5.0:
-                logger.warning(f"Loss computation took {check_time:.2f}s")
+                tqdm.write(f"⚠ Loss computation took {check_time:.2f}s")
             
             # Backward pass
             backward_start = time.time()
@@ -664,7 +487,14 @@ class WANTrainer:
             self.accelerator.backward(loss)
             backward_time = time.time() - backward_start
             if backward_time > 10.0:
-                logger.warning(f"Backward pass took {backward_time:.2f}s")
+                tqdm.write(f"⚠ Backward pass took {backward_time:.2f}s")
+            
+            # Check driver after backward pass
+            crash_info = self.driver_monitor.check_after_operation("backward_pass")
+            if crash_info:
+                tqdm.write(f"🚨 [DRIVER CRASH] Driver crashed during backward pass: {crash_info.get('message')}")
+                # Don't raise here - backward pass might complete even if driver is recovering
+                # But log it for tracking
             
             # Optimizer step
             optimizer_start = time.time()
@@ -674,7 +504,7 @@ class WANTrainer:
             optimizer.zero_grad()
             optimizer_time = time.time() - optimizer_start
             if optimizer_time > 5.0:
-                logger.warning(f"Optimizer step took {optimizer_time:.2f}s")
+                tqdm.write(f"⚠ Optimizer step took {optimizer_time:.2f}s")
             
             # Synchronize for ROCm stability
             sync_start = time.time()
@@ -682,13 +512,19 @@ class WANTrainer:
                 torch.cuda.synchronize()
             sync_time = time.time() - sync_start
             if sync_time > 5.0:
-                logger.warning(f"GPU sync took {sync_time:.2f}s")
+                tqdm.write(f"⚠ GPU sync took {sync_time:.2f}s")
+            
+            # Check driver after sync (catches crashes during operations)
+            crash_info = self.driver_monitor.check_after_operation("sync")
+            if crash_info:
+                tqdm.write(f"🚨 [DRIVER CRASH] Driver crashed during sync: {crash_info.get('message')}")
+                # Don't raise here - sync might fail if driver is recovering
+                # But log it for tracking
             
             step_total = time.time() - step_start
-            # Only log detailed breakdown if step is slow or every 10 steps
-            if step_total > 10.0 or (hasattr(self, '_last_logged_step') and (step - getattr(self, '_last_logged_step', -10)) >= 10):
+            # Only log detailed breakdown if step is slow
+            if step_total > 10.0:
                 logger.debug(f"Step breakdown: transfer={transfer_time:.2f}s, forward={forward_time:.2f}s, loss={check_time:.2f}s, backward={backward_time:.2f}s, optimizer={optimizer_time:.2f}s, sync={sync_time:.2f}s, total={step_total:.2f}s")
-                self._last_logged_step = step
             
             # Memory cleanup after backward pass
             if torch.cuda.is_available():
@@ -697,7 +533,7 @@ class WANTrainer:
             return loss
         except KeyboardInterrupt:
             # Allow interruption during forward/backward pass
-            logger.info("Training step interrupted by user")
+            tqdm.write("⚠ Training step interrupted by user")
             raise
     
     def compute_loss(self, output, batch: Dict) -> torch.Tensor:

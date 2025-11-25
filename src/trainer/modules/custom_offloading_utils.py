@@ -88,7 +88,7 @@ class Offloader:
         if not debug:
             import os
 
-            debug = os.getenv("MUSUBI_TUNER_OFFLOADER_DEBUG", "0") == "1"
+            debug = os.getenv("WAN_TUNER_OFFLOADER_DEBUG", "0") == "1"
 
         self.debug = debug
         self.debug_block_count = 0

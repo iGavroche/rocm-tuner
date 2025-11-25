@@ -139,7 +139,7 @@ class WANModelLoader:
         if not WAN_LOADING_AVAILABLE:
             raise ImportError(
                 "WAN model loading not available. "
-                "Parent project (musubi_tuner) must be installed or in path."
+                "WAN model loading requires local WAN modules."
             )
         
         # Validate model path
@@ -178,7 +178,7 @@ class WANModelLoader:
         # Use i2v_A14B config for WAN 2.2 i2v 14B models
         config = i2v_A14B
         
-        # Load model using parent project's loader
+        # Load model using local WAN loader
         try:
             model = load_wan_model(
                 config=config,

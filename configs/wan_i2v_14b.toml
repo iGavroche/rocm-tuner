@@ -11,14 +11,14 @@ timestep_boundary = 0.900  # Default for i2v-A14B
 [training]
 network_module = "networks.lora_wan"
 network_dim = 32
-network_alpha = 32
+network_alpha = 64
 mixed_precision = "auto"  # Auto-detect based on ROCm stability
-learning_rate = 1.0e-4
+learning_rate = 1.2e-4
 optimizer_type = "AdamW"
-max_train_epochs = 1  # Reduced for quick test
+max_train_epochs = 4  # Reduced for quick test
 save_every_n_epochs = 1
 gradient_checkpointing = true
-gradient_accumulation_steps = 1
+gradient_accumulation_steps = 2
 blocks_to_swap = 0
 
 [dataset]

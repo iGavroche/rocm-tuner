@@ -197,7 +197,7 @@ def flash_attention(
 
     # apply attention
     if attn_mode == "flash3":
-        # Not tested yet in musubi tuner.
+        # Not tested yet.
         # Note: dropout_p, window_size are not supported in FA3 now.
         x = flash_attn_interface.flash_attn_varlen_func(
             q=q,

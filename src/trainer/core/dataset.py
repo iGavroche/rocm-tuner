@@ -13,7 +13,7 @@ from ..rocm.tensor_safety import TensorSafetyChecker, validate_batch
 
 logger = logging.getLogger(__name__)
 
-# Import encoder (optional, will be None if parent project not available)
+# Import encoder (optional, will be None if not available)
 try:
     from .encoders import WAN22I2VEncoder
     ENCODER_AVAILABLE = True
@@ -31,8 +31,6 @@ class WANDataset(Dataset):
         cache_dir: Optional[str] = None,
         resolution: tuple = (720, 1280),
         encoder: Optional[WAN22I2VEncoder] = None,
-        max_items: Optional[int] = None,
-        cache_dtype: Optional[torch.dtype] = None,
         **kwargs
     ):
         """
@@ -43,8 +41,6 @@ class WANDataset(Dataset):
             cache_dir: Directory for cached latents (optional)
             resolution: Target resolution (height, width)
             encoder: WAN 2.2 i2v encoder (optional, will use placeholders if None)
-            max_items: Maximum number of items to load (for quick mode, None = all items)
-            cache_dtype: Dtype to use for cached tensors (default: float16 for latents, float16 for embeddings)
         """
         self.data_dir = Path(data_dir)
         self.cache_dir = Path(cache_dir) if cache_dir else None
@@ -61,28 +57,14 @@ class WANDataset(Dataset):
         self.encoder = encoder
         self.safety_checker = TensorSafetyChecker()
         
-        # Set cache dtype (default to float16 for model compatibility)
-        # This ensures cached latents/embeddings match model dtype and save space
-        self.cache_dtype = cache_dtype if cache_dtype is not None else torch.float16
-        logger.info(f"Cache dtype set to {self.cache_dtype}")
-        
         # Check if encoder is available
         if encoder is None and ENCODER_AVAILABLE:
             logger.warning("Encoder not provided. Will use placeholder tensors. Provide encoder for real encoding.")
         elif encoder is None and not ENCODER_AVAILABLE:
-            logger.warning("Encoder not available (parent project not in path). Will use placeholder tensors.")
+            logger.warning("Encoder not available. Will use placeholder tensors.")
         
         # Load dataset items
-        all_items = self._load_items()
-        
-        # Limit items if max_items is specified
-        if max_items is not None and max_items > 0:
-            original_len = len(all_items)
-            self.items = all_items[:max_items]
-            logger.info(f"Limited dataset from {original_len} to {len(self.items)} items (max_items={max_items})")
-        else:
-            self.items = all_items
-        
+        self.items = self._load_items()
         logger.info(f"Loaded {len(self.items)} dataset items")
         
         # For testing: if no items found, create a minimal dummy dataset
@@ -188,18 +170,16 @@ class WANDataset(Dataset):
                     cached_data = torch.load(cache_path, map_location="cpu")
                     load_time = time.time() - load_start
                     logger.info(f"  ✓ Cache loaded successfully in {load_time:.2f}s")
-                    # Ensure all tensors are on CPU and in correct dtype
-                    # Cached tensors should already be in cache_dtype (float16), but handle old caches
+                    # Ensure all tensors are on CPU (should already be, but be safe)
+                    # Only call .cpu() if tensor is not already on CPU (avoid unnecessary operations)
                     batch = {}
                     for k, v in cached_data.items():
                         if isinstance(v, torch.Tensor):
-                            # Move to CPU if needed
-                            v_cpu = v.cpu() if v.device.type != 'cpu' else v
-                            # Convert to cache_dtype if cached in old format (backward compatibility)
-                            if v_cpu.dtype != self.cache_dtype:
-                                logger.debug(f"Converting cached {k} from {v_cpu.dtype} to {self.cache_dtype}")
-                                v_cpu = v_cpu.to(dtype=self.cache_dtype)
-                            batch[k] = v_cpu
+                            # Only move to CPU if not already there (faster)
+                            if v.device.type != 'cpu':
+                                batch[k] = v.cpu()
+                            else:
+                                batch[k] = v
                         else:
                             batch[k] = v
                     # Add caption if not in cache
@@ -232,36 +212,20 @@ class WANDataset(Dataset):
             # Use placeholder tensors
             batch = self._create_placeholder_batch(caption, file_path)
         
-        # Ensure all tensors are on CPU and convert to cache dtype
-        batch_cached = {}
-        for k, v in batch.items():
-            if isinstance(v, torch.Tensor):
-                v_cpu = v.cpu()
-                # Convert to cache dtype for storage efficiency and model compatibility
-                # latents: convert from float32 (VAE output) to float16
-                # prompt_embeds: convert from bfloat16 (T5 output) to float16
-                # clip_features: already float16, but ensure consistency
-                if v_cpu.dtype != self.cache_dtype:
-                    logger.debug(f"Converting {k} from {v_cpu.dtype} to {self.cache_dtype} for caching")
-                    v_cpu = v_cpu.to(dtype=self.cache_dtype)
-                batch_cached[k] = v_cpu
-            else:
-                batch_cached[k] = v
+        # Ensure all tensors are on CPU initially
+        batch = {k: v.cpu() if isinstance(v, torch.Tensor) else v 
+                for k, v in batch.items()}
         
         # Save to cache if cache directory is available
         if self.cache_dir and cache_path:
             try:
                 self.cache_dir.mkdir(parents=True, exist_ok=True)
-                # Only save tensor data to cache (already converted to cache_dtype)
-                cache_data = {k: v for k, v in batch_cached.items() if isinstance(v, torch.Tensor)}
+                # Only save tensor data to cache
+                cache_data = {k: v for k, v in batch.items() if isinstance(v, torch.Tensor)}
                 torch.save(cache_data, cache_path)
-                logger.debug(f"Cached data to {cache_path} (dtype: {self.cache_dtype})")
+                logger.debug(f"Cached data to {cache_path}")
             except Exception as e:
                 logger.warning(f"Failed to save cache to {cache_path}: {e}")
-        
-        # Return batch with original dtypes (conversion happens during training)
-        batch = {k: v.cpu() if isinstance(v, torch.Tensor) else v 
-                for k, v in batch.items()}
         
         return batch
     
@@ -365,8 +329,6 @@ def create_dataset(
     cache_dir: Optional[str] = None,
     resolution: tuple = (720, 1280),
     encoder: Optional[WAN22I2VEncoder] = None,
-    max_items: Optional[int] = None,
-    cache_dtype: Optional[torch.dtype] = None,
     **kwargs
 ) -> WANDataset:
     """
@@ -377,8 +339,6 @@ def create_dataset(
         cache_dir: Directory for cached latents
         resolution: Target resolution (height, width)
         encoder: WAN 2.2 i2v encoder (optional)
-        max_items: Maximum number of items to load (for quick mode, None = all items)
-        cache_dtype: Dtype to use for cached tensors (default: float16 for model compatibility)
         **kwargs: Additional arguments passed to WANDataset
     """
     return WANDataset(
@@ -386,8 +346,6 @@ def create_dataset(
         cache_dir=cache_dir,
         resolution=resolution,
         encoder=encoder,
-        max_items=max_items,
-        cache_dtype=cache_dtype,
         **kwargs
     )
 

@@ -55,16 +55,6 @@ def main():
         default=None,
         help="Output directory for checkpoints (overrides config)"
     )
-    parser.add_argument(
-        "--quick",
-        action="store_true",
-        help="Quick validation mode: train on 10 images for 100 steps"
-    )
-    parser.add_argument(
-        "--resume",
-        action="store_true",
-        help="Resume training from latest checkpoint in output directory"
-    )
     
     args = parser.parse_args()
     
@@ -83,7 +73,7 @@ def main():
     if dataset_toml_path:
         try:
             dataset_toml = load_config(dataset_toml_path)
-            # Extract first dataset entry (parent project format uses [[datasets]] array)
+            # Extract first dataset entry (dataset config format uses [[datasets]] array)
             if "datasets" in dataset_toml and len(dataset_toml["datasets"]) > 0:
                 ds_entry = dataset_toml["datasets"][0]
                 # Merge dataset.toml values into dataset_config (dataset_config takes precedence)
@@ -125,10 +115,8 @@ def main():
     except ImportError as e:
         logger.error(f"Failed to load WAN model: {e}")
         logger.error("\nTo use WAN model loading, you need to:")
-        logger.error("1. Install the parent project (musubi-tuner) or")
-        logger.error("2. Add the parent project's src directory to PYTHONPATH")
-        logger.error("\nExample:")
-        logger.error("  $env:PYTHONPATH = 'C:\\path\\to\\musubi-tuner\\src;$env:PYTHONPATH'")
+        logger.error("WAN model loading requires local WAN modules.")
+        logger.error("Please ensure all required WAN model files are available.")
         sys.exit(1)
     except FileNotFoundError as e:
         logger.error(f"Model file not found: {e}")
@@ -147,23 +135,6 @@ def main():
         logger.info("Enabling gradient checkpointing to reduce memory usage...")
         model.enable_gradient_checkpointing(activation_cpu_offloading=False)
         logger.info("Gradient checkpointing enabled")
-    
-    # Enable block swap if configured (for memory optimization)
-    # Must be enabled before LoRA is applied
-    blocks_to_swap = training_config.get("blocks_to_swap", 20)
-    if blocks_to_swap and blocks_to_swap > 0:
-        logger.info(f"Enabling block swap with {blocks_to_swap} blocks...")
-        device = models["device"]
-        # Block swap supports backward pass for training
-        model.enable_block_swap(
-            blocks_to_swap=blocks_to_swap,
-            device=device,
-            supports_backward=True,
-            use_pinned_memory=False,  # Pinned memory can cause issues on ROCm
-        )
-        # Set to training mode (supports backward pass)
-        model.switch_block_swap_for_training()
-        logger.info("Block swap enabled for training")
     
     lora_network = create_lora_network(
         model=model,
@@ -197,30 +168,19 @@ def main():
         else:
             logger.warning("VAE or T5 path not provided in config. Will use placeholder tensors.")
     else:
-        logger.warning("Encoder not available (parent project not in path). Will use placeholder tensors.")
+        logger.warning("Encoder not available. Will use placeholder tensors.")
     
-    # Create dataset (limit to 10 items for quick mode)
-    max_items = 10 if args.quick else None
-    if args.quick:
-        logger.info("Quick mode enabled: limiting dataset to 10 items")
+    # Create dataset
     dataset = create_dataset(
         data_dir=dataset_config.get("data_dir", "./data"),
         cache_dir=dataset_config.get("cache_dir"),
         resolution=tuple(dataset_config.get("resolution", [720, 1280])),
         encoder=encoder,
-        max_items=max_items,
     )
     
     # Create trainer
-    logger.info("Creating trainer...")
-    # In quick mode, skip auto-detection to avoid potential crashes
-    mixed_precision = training_config.get("mixed_precision", "auto")
-    if args.quick and mixed_precision == "auto":
-        logger.info("Quick mode: skipping precision auto-detection, using 'no' (FP32)")
-        mixed_precision = "no"
-    
     trainer_config = {
-        "mixed_precision": mixed_precision,
+        "mixed_precision": training_config.get("mixed_precision", "auto"),
         "gradient_accumulation_steps": training_config.get("gradient_accumulation_steps", 1),
         "learning_rate": training_config.get("learning_rate", 1.0e-4),
         "optimizer_type": training_config.get("optimizer_type", "AdamW"),
@@ -229,15 +189,9 @@ def main():
         "output_name": output_name,
         "model_path": model_config.get("dit_path"),
         "blocks_to_swap": training_config.get("blocks_to_swap", 20),
-        "max_steps": 100 if args.quick else None,  # Limit to 100 steps in quick mode
+        "config_path": args.config,  # Pass config path for sampling
     }
-    try:
-        logger.info("Initializing WANTrainer...")
-        trainer = WANTrainer(trainer_config)
-        logger.info("Trainer initialized successfully")
-    except Exception as e:
-        logger.error(f"Failed to create trainer: {e}", exc_info=True)
-        raise
+    trainer = WANTrainer(trainer_config)
     
     # Create optimizer
     import torch.optim as optim
@@ -245,29 +199,6 @@ def main():
         lora_network.get_trainable_params(),
         lr=trainer_config["learning_rate"]
     )
-    
-    # Check for resume
-    resume_epoch = 0
-    resume_step = 0
-    checkpoint_path = None
-    if args.resume:
-        logger.info("Resume mode enabled: searching for latest checkpoint...")
-        try:
-            checkpoint_info = trainer.find_latest_checkpoint(output_dir)
-            if checkpoint_info:
-                checkpoint_path, checkpoint_epoch, checkpoint_step = checkpoint_info
-                logger.info(f"Found checkpoint: {checkpoint_path}")
-                logger.info(f"  Epoch: {checkpoint_epoch}, Step: {checkpoint_step}")
-                resume_epoch = checkpoint_epoch
-                resume_step = checkpoint_step
-            else:
-                logger.warning("No checkpoint found in output directory, starting from beginning")
-        except Exception as e:
-            logger.error(f"Error searching for checkpoint: {e}")
-            logger.warning("Starting from beginning instead")
-            resume_epoch = 0
-            resume_step = 0
-            checkpoint_path = None
     
     # Start training
     logger.info("Starting training...")
@@ -279,9 +210,6 @@ def main():
             dataset=dataset,
             optimizer=optimizer,
             num_epochs=num_epochs,
-            start_epoch=resume_epoch,
-            start_step=resume_step,
-            checkpoint_path=checkpoint_path,
         )
         
         # Save final checkpoint (only if training completed normally)

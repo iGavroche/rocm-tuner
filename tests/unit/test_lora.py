@@ -220,7 +220,7 @@ class TestWANLoRANetwork:
         # Should have save_weights method
         assert hasattr(lora_network, "save_weights")
         
-        # Will raise NotImplementedError until implemented
+        # Will raise NotImplementedError if model is not a PEFT model
         with pytest.raises(NotImplementedError):
             lora_network.save_weights("test_path.safetensors")
 
@@ -232,9 +232,14 @@ class TestWANLoRANetwork:
         # Should have apply_lora method
         assert hasattr(lora_network, "apply_lora")
         
-        # Will raise NotImplementedError until implemented
-        with pytest.raises(NotImplementedError):
-            lora_network.apply_lora()
+        # apply_lora should work even with mock models (it will apply PEFT)
+        # The method should handle models without num_parameters gracefully
+        lora_network.apply_lora()
+        # If it succeeds, verify the model is now a PEFT model
+        assert hasattr(lora_network.model, 'peft_config') or hasattr(lora_network.model, 'base_model')
+
+
+
 
 
 

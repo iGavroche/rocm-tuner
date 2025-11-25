@@ -9,18 +9,17 @@ from accelerate import init_empty_weights
 
 import logging
 
+# Local imports - no parent project dependency
 from ...utils.lora_utils import load_safetensors_with_lora_and_fp8
 from ...utils.model_utils import create_cpu_offloading_wrapper
 from ...utils.safetensors_utils import MemoryEfficientSafeOpen
-
-logger = logging.getLogger(__name__)
-logging.basicConfig(level=logging.INFO)
-
 from ...utils.device_utils import clean_memory_on_device
-
 from .attention import flash_attention
 from ...modules.custom_offloading_utils import ModelOffloader
 from ...modules.fp8_optimization_utils import apply_fp8_monkey_patch, optimize_state_dict_with_fp8
+
+logger = logging.getLogger(__name__)
+logging.basicConfig(level=logging.INFO)
 
 __all__ = ["WanModel"]
 
@@ -609,16 +608,14 @@ class Head(nn.Module):
             e(Tensor): Shape [B, C] for 2.1, [B, L, 6, C] for 2.2
         """
         assert e.dtype == torch.float32
-        org_dtype = x.dtype
         if self.model_version == "2.1":
             e = (self.modulation.to(torch.float32) + e.unsqueeze(1)).chunk(2, dim=1)
             # x = self.head(self.norm(x) * (1 + e[1]) + e[0])
-            # Convert norm to float32 for computation with float32 time embeddings, then convert back
-            x = self.head(torch.addcmul(e[0], self.norm(x).float(), (1 + e[1])).to(org_dtype))
+            x = self.head(torch.addcmul(e[0], self.norm(x), (1 + e[1])))
         else:  # For Wan2.2
             e = (self.modulation.unsqueeze(0).to(torch.float32) + e.unsqueeze(2)).chunk(2, dim=2)
             # x = self.head(self.norm(x) * (1 + e[1].squeeze(2)) + e[0].squeeze(2))
-            # Convert norm to float32 for computation with float32 time embeddings, then convert back
+            org_dtype = x.dtype
             x = self.head(torch.addcmul(e[0].squeeze(2), self.norm(x).float(), (1 + e[1].squeeze(2))).to(org_dtype))
 
         return x
